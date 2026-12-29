@@ -122,7 +122,7 @@ object StatsCalculator {
                     status = PaceStatus.BEFORE_START,
                     statusLabel = "Starts Jan 1, 2027",
                     headline = "$daysUntilStart ${pluralize(daysUntilStart, "day")} until kickoff",
-                    detail = "Clear a few high-value Rs. 300+ tiles early or start fresh on Jan 1.",
+                    detail = "Start whenever you like — every saved tile counts toward 2027.",
                     dayOfChallenge = 0,
                     expectedDaysByToday = 0,
                     daysDelta = 0,

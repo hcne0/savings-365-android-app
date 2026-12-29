@@ -7,11 +7,11 @@
 
     <!-- Deep OLED Dark Sage Canvas -->
     <path
-        android:fillColor="#0D110F"
+        android:fillColor="#090C0A"
         android:pathData="M0,0h108v108h-108z" />
 
     <!-- Subtle radial-feel sage halo -->
     <path
-        android:fillColor="#131B17"
+        android:fillColor="#0F1310"
         android:pathData="M54,4A50,50 0,1 1,4 54A50,50 0,0 1,54 4Z" />
 </vector>

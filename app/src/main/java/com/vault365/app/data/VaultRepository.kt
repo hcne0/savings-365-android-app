@@ -3,36 +3,52 @@ package com.vault365.app.data
 import com.vault365.app.data.backup.BackupSerializer
 import com.vault365.app.data.local.CompletedTileDao
 import com.vault365.app.data.local.CompletedTileEntity
+import com.vault365.app.data.preferences.PreferencesStore
 import com.vault365.app.data.preferences.UserPreferences
-import com.vault365.app.data.preferences.UserPreferencesRepository
+import com.vault365.app.domain.CommitBatch
 import com.vault365.app.domain.SavingsMode
 import com.vault365.app.domain.ThemeMode
 import kotlinx.coroutines.flow.Flow
 
 class VaultRepository(
     private val completedTileDao: CompletedTileDao,
-    private val preferencesRepository: UserPreferencesRepository
+    private val preferencesStore: PreferencesStore
 ) {
     val completedTilesFlow: Flow<List<CompletedTileEntity>> = completedTileDao.observeAll()
-    val preferencesFlow: Flow<UserPreferences> = preferencesRepository.preferencesFlow
+    val preferencesFlow: Flow<UserPreferences> = preferencesStore.preferencesFlow
 
-    suspend fun markCompleted(dayIndex: Int, timestampMillis: Long = System.currentTimeMillis()) {
-        completedTileDao.upsert(CompletedTileEntity(dayIndex = dayIndex, completedAtMillis = timestampMillis))
+    /** Saves every not-yet-saved day in [dayIndices] with one shared timestamp. */
+    suspend fun commitBatch(
+        dayIndices: List<Int>,
+        timestampMillis: Long = System.currentTimeMillis()
+    ): CommitBatch? {
+        val alreadyCompleted = completedTileDao.getAll().mapTo(HashSet()) { it.dayIndex }
+        val batch = CommitBatch.plan(dayIndices, alreadyCompleted, timestampMillis) ?: return null
+        completedTileDao.upsertAll(
+            batch.dayIndices.map { CompletedTileEntity(dayIndex = it, completedAtMillis = batch.committedAtMillis) }
+        )
+        return batch
     }
 
-    suspend fun markAllCompleted(dayIndices: List<Int>, timestampMillis: Long = System.currentTimeMillis()) {
-        if (dayIndices.isEmpty()) return
-        val entities = dayIndices.map { CompletedTileEntity(dayIndex = it, completedAtMillis = timestampMillis) }
-        completedTileDao.upsertAll(entities)
+    /** Reverts only the tiles that still carry this batch's timestamp. Returns how many were reverted. */
+    suspend fun undoBatch(batch: CommitBatch): Int {
+        val current = completedTileDao.getAll().associate { it.dayIndex to it.completedAtMillis }
+        val targets = batch.undoTargets(current)
+        if (targets.isNotEmpty()) {
+            completedTileDao.deleteByDayIndices(targets)
+        }
+        return targets.size
     }
 
-    suspend fun unmarkCompleted(dayIndex: Int) {
+    /** Unchecks a tile and returns its previous timestamp (for Undo), or `null` if it was not saved. */
+    suspend fun uncheck(dayIndex: Int): Long? {
+        val existing = completedTileDao.getByDayIndex(dayIndex) ?: return null
         completedTileDao.deleteByDayIndex(dayIndex)
+        return existing.completedAtMillis
     }
 
-    suspend fun unmarkAll(dayIndices: List<Int>) {
-        if (dayIndices.isEmpty()) return
-        completedTileDao.deleteByDayIndices(dayIndices)
+    suspend fun restoreTile(dayIndex: Int, completedAtMillis: Long) {
+        completedTileDao.upsert(CompletedTileEntity(dayIndex = dayIndex, completedAtMillis = completedAtMillis))
     }
 
     suspend fun resetChallenge() {
@@ -40,15 +56,15 @@ class VaultRepository(
     }
 
     suspend fun setSavingsMode(mode: SavingsMode) {
-        preferencesRepository.setSavingsMode(mode)
+        preferencesStore.setSavingsMode(mode)
     }
 
     suspend fun setThemeMode(mode: ThemeMode) {
-        preferencesRepository.setThemeMode(mode)
+        preferencesStore.setThemeMode(mode)
     }
 
     suspend fun exportBackupJson(): String {
-        val prefs = preferencesRepository.getCurrentPreferences()
+        val prefs = preferencesStore.getCurrentPreferences()
         val tiles = completedTileDao.getAll()
         return BackupSerializer.encode(
             savingsMode = prefs.savingsMode,
@@ -58,11 +74,10 @@ class VaultRepository(
     }
 
     suspend fun importBackupJson(rawJson: String): Result<Int> {
-        val decodedResult = BackupSerializer.decode(rawJson)
-        return decodedResult.map { decoded ->
+        return BackupSerializer.decode(rawJson).map { decoded ->
             completedTileDao.replaceAll(decoded.tiles)
-            preferencesRepository.setSavingsMode(decoded.savingsMode)
-            preferencesRepository.setThemeMode(decoded.themeMode)
+            preferencesStore.setSavingsMode(decoded.savingsMode)
+            preferencesStore.setThemeMode(decoded.themeMode)
             decoded.tiles.size
         }
     }

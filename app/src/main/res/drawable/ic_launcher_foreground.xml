@@ -7,35 +7,35 @@
 
     <!-- Minimal Dark Sage Rounded Tile -->
     <path
-        android:fillColor="#161D19"
-        android:strokeColor="#6EE7B7"
+        android:fillColor="#181C19"
+        android:strokeColor="#8FB8A2"
         android:strokeWidth="2.6"
         android:pathData="M38,24 L70,24 Q84,24 84,38 L84,70 Q84,84 70,84 L38,84 Q24,84 24,70 L24,38 Q24,24 38,24 Z" />
 
     <!-- Inner subtle sage hairline -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#26332C"
+        android:strokeColor="#24332A"
         android:strokeWidth="1.0"
         android:pathData="M39,28.5 L69,28.5 Q79.5,28.5 79.5,39 L79.5,69 Q79.5,79.5 69,79.5 L39,79.5 Q28.5,79.5 28.5,69 L28.5,39 Q28.5,28.5 39,28.5 Z" />
 
     <!-- Top-left micro-tag line (echoing #day tile aesthetic) -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#86A395"
+        android:strokeColor="#6B7770"
         android:strokeWidth="2.2"
         android:strokeLineCap="round"
         android:pathData="M33.5,36 L43.5,36" />
 
-    <!-- Top-right Warm Amber accent pip (echoing Rs. 300+ high-value accent) -->
+    <!-- Top-right muted sage accent pip -->
     <path
-        android:fillColor="#FBBF24"
+        android:fillColor="#A7C9B7"
         android:pathData="M72.5,33 A3,3 0,1 1,69.5 36 A3,3 0,0 1,72.5 33 Z" />
 
     <!-- Crisp geometric "3" -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#F0FDF4"
+        android:strokeColor="#F4F6F5"
         android:strokeWidth="3.4"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
@@ -44,7 +44,7 @@
     <!-- Crisp geometric "6" -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#F0FDF4"
+        android:strokeColor="#F4F6F5"
         android:strokeWidth="3.4"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
@@ -53,7 +53,7 @@
     <!-- Crisp geometric "5" -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#6EE7B7"
+        android:strokeColor="#8FB8A2"
         android:strokeWidth="3.4"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"

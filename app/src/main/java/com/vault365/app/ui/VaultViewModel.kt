@@ -5,10 +5,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.vault365.app.data.VaultRepository
+import com.vault365.app.data.local.CompletedTileEntity
+import com.vault365.app.data.preferences.UserPreferences
 import com.vault365.app.domain.ActivityLogEntry
+import com.vault365.app.domain.CommitBatch
 import com.vault365.app.domain.GridFilter
-import com.vault365.app.domain.MatchAmountResult
-import com.vault365.app.domain.MatchAmountSolver
+import com.vault365.app.domain.KeypadPreview
+import com.vault365.app.domain.KeypadPreviewFormatter
 import com.vault365.app.domain.MonthlyBreakdownItem
 import com.vault365.app.domain.PaceReport
 import com.vault365.app.domain.PaceStatus
@@ -18,13 +21,15 @@ import com.vault365.app.domain.SavingsTile
 import com.vault365.app.domain.StatsCalculator
 import com.vault365.app.domain.ThemeMode
 import com.vault365.app.domain.TierSection
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -32,32 +37,44 @@ import java.time.LocalDate
 import java.time.ZoneId
 import kotlin.math.roundToInt
 
-enum class VaultTab(val label: String) {
-    GRID("Grid"),
-    STATS("Stats")
+enum class VaultScreen {
+    KEYPAD,
+    GRID,
+    STATS
 }
+
+sealed interface UndoAction {
+    data class RevertBatch(val batch: CommitBatch) : UndoAction
+    data class RestoreTile(val dayIndex: Int, val completedAtMillis: Long) : UndoAction
+}
+
+@Immutable
+data class VaultNotice(
+    val id: Long,
+    val message: String,
+    val undoAction: UndoAction?
+)
 
 @Immutable
 data class VaultUiState(
     val isLoaded: Boolean = false,
-    val selectedTab: VaultTab = VaultTab.GRID,
+    val screen: VaultScreen = VaultScreen.KEYPAD,
     val savingsMode: SavingsMode = SavingsMode.ROUNDED_TENS,
     val themeMode: ThemeMode = ThemeMode.DARK_SAGE,
-    val selectedFilter: GridFilter = GridFilter.ALL,
+    val gridFilter: GridFilter = GridFilter.ALL,
     val allTiles: List<SavingsTile> = emptyList(),
-    val tierSections: List<TierSection> = emptyList(),
+    val gridSections: List<TierSection> = emptyList(),
     val totalSavedPkr: Int = 0,
     val goalPkr: Int = SavingsMath.GOAL_ROUNDED_TENS_PKR,
     val remainingPkr: Int = SavingsMath.GOAL_ROUNDED_TENS_PKR,
     val completedCount: Int = 0,
-    val highValueRemainingCount: Int = 0,
     val progressFraction: Float = 0f,
     val progressPercent: Int = 0,
     val currentStreak: Int = 0,
     val longestStreak: Int = 0,
     val paceReport: PaceReport = PaceReport(
         status = PaceStatus.BEFORE_START,
-        statusLabel = "2027 Challenge",
+        statusLabel = "",
         headline = "",
         detail = "",
         dayOfChallenge = 0,
@@ -70,167 +87,145 @@ data class VaultUiState(
     val monthlyBreakdown: List<MonthlyBreakdownItem> = emptyList(),
     val recentActivity: List<ActivityLogEntry> = emptyList(),
     val inspectedTile: SavingsTile? = null,
-    val isMatchSheetOpen: Boolean = false,
-    val matchAmountInput: String = "",
-    val matchResult: MatchAmountResult? = null,
+    val keypadInput: String = "",
+    val keypadPreview: KeypadPreview = KeypadPreview.Empty,
+    val keypadCaption: String = "",
+    val notice: VaultNotice? = null,
+    val isResetDialogOpen: Boolean = false
+) {
+    val canCommitKeypad: Boolean
+        get() = keypadPreview is KeypadPreview.Match
+}
+
+/** Short-lived UI controls that live only in the ViewModel (survive rotation, reset on relaunch). */
+private data class UiControls(
+    val screen: VaultScreen = VaultScreen.KEYPAD,
+    val gridFilter: GridFilter = GridFilter.ALL,
+    val inspectedDayIndex: Int? = null,
+    val keypadInput: String = "",
+    val notice: VaultNotice? = null,
     val isResetDialogOpen: Boolean = false
 )
 
-sealed interface VaultUiEvent {
-    data class ShowUndoSnackbar(
-        val message: String,
-        val dayIndicesToUndo: List<Int>
-    ) : VaultUiEvent
-
-    data class ShowMessage(val message: String) : VaultUiEvent
-}
-
-private data class LocalUiControls(
-    val selectedTab: VaultTab = VaultTab.GRID,
-    val selectedFilter: GridFilter = GridFilter.ALL,
-    val inspectedDayIndex: Int? = null,
-    val isMatchSheetOpen: Boolean = false,
-    val matchAmountInput: String = "",
-    val isResetDialogOpen: Boolean = false
+/** Everything derived from Room + DataStore. Recomputed only when persisted data changes, not per keystroke. */
+private data class VaultSnapshot(
+    val savingsMode: SavingsMode,
+    val themeMode: ThemeMode,
+    val allTiles: List<SavingsTile>,
+    val uncheckedTiles: List<SavingsTile>,
+    val totalSavedPkr: Int,
+    val goalPkr: Int,
+    val remainingPkr: Int,
+    val completedCount: Int,
+    val progressFraction: Float,
+    val progressPercent: Int,
+    val currentStreak: Int,
+    val longestStreak: Int,
+    val paceReport: PaceReport,
+    val monthlyBreakdown: List<MonthlyBreakdownItem>,
+    val recentActivity: List<ActivityLogEntry>
 )
 
 class VaultViewModel(
     private val repository: VaultRepository
 ) : ViewModel() {
 
-    private val controls = MutableStateFlow(LocalUiControls())
-    private val _events = MutableSharedFlow<VaultUiEvent>(extraBufferCapacity = 8)
-    val events: SharedFlow<VaultUiEvent> = _events.asSharedFlow()
+    private val controls = MutableStateFlow(UiControls())
+    private var noticeJob: Job? = null
+    private var noticeCounter = 0L
 
-    val uiState: StateFlow<VaultUiState> = combine(
+    private val snapshots: Flow<VaultSnapshot> = combine(
         repository.completedTilesFlow,
-        repository.preferencesFlow,
-        controls
-    ) { completedEntities, prefs, ctrl ->
-        val completedMap = completedEntities.associate { it.dayIndex to it.completedAtMillis }
-        val allTiles = SavingsMath.buildAllTiles(completedMap, prefs.savingsMode)
-        val tierSections = SavingsMath.buildTierSections(allTiles, prefs.savingsMode, ctrl.selectedFilter)
+        repository.preferencesFlow
+    ) { entities, prefs -> buildSnapshot(entities, prefs) }
 
-        val completedTiles = allTiles.filter { it.isCompleted }
-        val uncheckedTiles = allTiles.filter { !it.isCompleted }
-        val totalSaved = completedTiles.sumOf { it.amountPkr }
-        val goal = SavingsMath.goalForMode(prefs.savingsMode)
-        val remaining = (goal - totalSaved).coerceAtLeast(0)
-        val completedCount = completedTiles.size
-        val highValueRemaining = uncheckedTiles.count { it.isHighValue }
-        val progressFraction = (totalSaved.toFloat() / goal.toFloat()).coerceIn(0f, 1f)
-        val progressPercent = (progressFraction * 100f).roundToInt()
-
-        val timestamps = completedEntities.map { it.completedAtMillis }
-        val zoneId = ZoneId.systemDefault()
-        val today = LocalDate.now(zoneId)
-
-        val currentStreak = StatsCalculator.calculateCurrentStreak(timestamps, today, zoneId)
-        val longestStreak = StatsCalculator.calculateLongestStreak(timestamps, zoneId)
-        val paceReport = StatsCalculator.calculatePaceReport(
-            completedCount = completedCount,
-            totalSavedPkr = totalSaved,
-            goalPkr = goal,
-            completedAtMillisList = timestamps,
-            today = today,
-            zoneId = zoneId
-        )
-        val monthlyBreakdown = StatsCalculator.calculateMonthlyBreakdown(completedTiles, zoneId)
-        val recentActivity = completedTiles
-            .sortedByDescending { it.completedAtMillis ?: 0L }
-            .map { tile ->
-                ActivityLogEntry(
-                    dayIndex = tile.dayIndex,
-                    amountPkr = tile.amountPkr,
-                    completedAtMillis = tile.completedAtMillis ?: 0L,
-                    isHighValue = tile.isHighValue
-                )
-            }
-
-        val inspectedTile = ctrl.inspectedDayIndex
-            ?.let { idx -> allTiles.getOrNull(idx - 1) }
-            ?.takeIf { it.isCompleted }
-
-        val matchResult = if (ctrl.isMatchSheetOpen) {
-            val parsedAmount = ctrl.matchAmountInput.toIntOrNull() ?: 0
-            if (parsedAmount > 0) {
-                MatchAmountSolver.findBestMatch(
-                    uncheckedTiles = uncheckedTiles,
-                    targetAmount = parsedAmount,
-                    mode = prefs.savingsMode
-                )
-            } else {
-                null
-            }
-        } else {
-            null
-        }
-
+    val uiState: StateFlow<VaultUiState> = combine(snapshots, controls) { snap, ctrl ->
+        val amount = ctrl.keypadInput.toIntOrNull() ?: 0
+        val preview = KeypadPreviewFormatter.buildPreview(amount, snap.uncheckedTiles, snap.savingsMode)
         VaultUiState(
             isLoaded = true,
-            selectedTab = ctrl.selectedTab,
-            savingsMode = prefs.savingsMode,
-            themeMode = prefs.themeMode,
-            selectedFilter = ctrl.selectedFilter,
-            allTiles = allTiles,
-            tierSections = tierSections,
-            totalSavedPkr = totalSaved,
-            goalPkr = goal,
-            remainingPkr = remaining,
-            completedCount = completedCount,
-            highValueRemainingCount = highValueRemaining,
-            progressFraction = progressFraction,
-            progressPercent = progressPercent,
-            currentStreak = currentStreak,
-            longestStreak = longestStreak,
-            paceReport = paceReport,
-            monthlyBreakdown = monthlyBreakdown,
-            recentActivity = recentActivity,
-            inspectedTile = inspectedTile,
-            isMatchSheetOpen = ctrl.isMatchSheetOpen,
-            matchAmountInput = ctrl.matchAmountInput,
-            matchResult = matchResult,
+            screen = ctrl.screen,
+            savingsMode = snap.savingsMode,
+            themeMode = snap.themeMode,
+            gridFilter = ctrl.gridFilter,
+            allTiles = snap.allTiles,
+            gridSections = SavingsMath.buildTierSections(snap.allTiles, ctrl.gridFilter),
+            totalSavedPkr = snap.totalSavedPkr,
+            goalPkr = snap.goalPkr,
+            remainingPkr = snap.remainingPkr,
+            completedCount = snap.completedCount,
+            progressFraction = snap.progressFraction,
+            progressPercent = snap.progressPercent,
+            currentStreak = snap.currentStreak,
+            longestStreak = snap.longestStreak,
+            paceReport = snap.paceReport,
+            monthlyBreakdown = snap.monthlyBreakdown,
+            recentActivity = snap.recentActivity,
+            inspectedTile = ctrl.inspectedDayIndex?.let { snap.allTiles.getOrNull(it - 1) },
+            keypadInput = ctrl.keypadInput,
+            keypadPreview = preview,
+            keypadCaption = KeypadPreviewFormatter.caption(preview),
+            notice = ctrl.notice,
             isResetDialogOpen = ctrl.isResetDialogOpen
         )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = VaultUiState()
-    )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = VaultUiState()
+        )
 
-    fun selectTab(tab: VaultTab) {
-        controls.update { it.copy(selectedTab = tab) }
+    // ---------------------------------------------------------------- Navigation
+
+    fun navigateTo(screen: VaultScreen) {
+        controls.update { it.copy(screen = screen) }
     }
 
     fun selectFilter(filter: GridFilter) {
-        controls.update { it.copy(selectedFilter = filter) }
+        controls.update { it.copy(gridFilter = filter) }
     }
 
-    fun onTileTap(tile: SavingsTile) {
+    // ---------------------------------------------------------------- Keypad
+
+    fun onKeypadDigit(digit: Int) {
+        controls.update { it.copy(keypadInput = KeypadPreviewFormatter.appendDigit(it.keypadInput, digit)) }
+    }
+
+    fun onKeypadBackspace() {
+        controls.update { it.copy(keypadInput = KeypadPreviewFormatter.backspace(it.keypadInput)) }
+    }
+
+    fun onKeypadClear() {
+        controls.update { it.copy(keypadInput = "") }
+    }
+
+    /**
+     * Re-solves against the latest typed amount (not a possibly one-frame-stale preview) and commits
+     * the matched tiles as a single undoable batch.
+     */
+    fun commitKeypad() {
+        val state = uiState.value
+        if (!state.isLoaded) return
+        val amount = controls.value.keypadInput.toIntOrNull() ?: return
+        val unchecked = state.allTiles.filter { !it.isCompleted }
+        val match = KeypadPreviewFormatter.buildPreview(amount, unchecked, state.savingsMode)
+            as? KeypadPreview.Match ?: return
+        controls.update { it.copy(keypadInput = "") }
+        commitTiles(match.result.selectedTiles)
+    }
+
+    // ---------------------------------------------------------------- Grid & tile sheet
+
+    fun onGridTileTap(tile: SavingsTile) {
         if (tile.isCompleted) {
-            controls.update { it.copy(inspectedDayIndex = tile.dayIndex) }
+            inspectTile(tile.dayIndex)
         } else {
-            viewModelScope.launch {
-                repository.markCompleted(tile.dayIndex)
-                _events.emit(
-                    VaultUiEvent.ShowUndoSnackbar(
-                        message = "Day #${tile.dayIndex} saved • ${SavingsMath.formatPkr(tile.amountPkr)}",
-                        dayIndicesToUndo = listOf(tile.dayIndex)
-                    )
-                )
-            }
+            commitTiles(listOf(tile))
         }
     }
 
-    fun onTileLongPress(tile: SavingsTile) {
-        if (tile.isCompleted) {
-            controls.update { it.copy(inspectedDayIndex = tile.dayIndex) }
-        } else {
-            onTileTap(tile)
-        }
-    }
-
-    fun inspectCompletedTile(dayIndex: Int) {
+    fun inspectTile(dayIndex: Int) {
         controls.update { it.copy(inspectedDayIndex = dayIndex) }
     }
 
@@ -238,67 +233,69 @@ class VaultViewModel(
         controls.update { it.copy(inspectedDayIndex = null) }
     }
 
-    fun uncheckTile(dayIndex: Int) {
-        val currentTile = uiState.value.allTiles.getOrNull(dayIndex - 1)
+    fun toggleTileFromDetail(dayIndex: Int) {
+        val tile = uiState.value.allTiles.getOrNull(dayIndex - 1) ?: return
         controls.update { it.copy(inspectedDayIndex = null) }
-        viewModelScope.launch {
-            repository.unmarkCompleted(dayIndex)
-            val amountSuffix = currentTile?.let { " • ${SavingsMath.formatPkr(it.amountPkr)}" } ?: ""
-            _events.emit(VaultUiEvent.ShowMessage("Day #$dayIndex unchecked$amountSuffix"))
-        }
-    }
-
-    fun undoSavedTiles(dayIndices: List<Int>) {
-        if (dayIndices.isEmpty()) return
-        viewModelScope.launch {
-            repository.unmarkAll(dayIndices)
-        }
-    }
-
-    fun openMatchSheet() {
-        controls.update { it.copy(isMatchSheetOpen = true, matchAmountInput = "") }
-    }
-
-    fun dismissMatchSheet() {
-        controls.update { it.copy(isMatchSheetOpen = false, matchAmountInput = "") }
-    }
-
-    fun updateMatchInput(rawInput: String) {
-        val digitsOnly = rawInput.filter { it.isDigit() }.take(6)
-        controls.update { it.copy(matchAmountInput = digitsOnly) }
-    }
-
-    fun applyQuickMatchAmount(amountPkr: Int) {
-        controls.update { it.copy(matchAmountInput = amountPkr.toString()) }
-    }
-
-    fun confirmMatchedTiles(selectedTiles: List<SavingsTile>) {
-        if (selectedTiles.isEmpty()) return
-        val ids = selectedTiles.map { it.dayIndex }
-        val total = selectedTiles.sumOf { it.amountPkr }
-        controls.update { it.copy(isMatchSheetOpen = false, matchAmountInput = "") }
-        viewModelScope.launch {
-            repository.markAllCompleted(ids)
-            val tileWord = if (ids.size == 1) "tile" else "tiles"
-            _events.emit(
-                VaultUiEvent.ShowUndoSnackbar(
-                    message = "Saved ${ids.size} $tileWord • ${SavingsMath.formatPkr(total)}",
-                    dayIndicesToUndo = ids
+        if (tile.isCompleted) {
+            viewModelScope.launch {
+                val previousTimestamp = repository.uncheck(dayIndex) ?: return@launch
+                showNotice(
+                    message = "#$dayIndex unchecked · ${SavingsMath.formatPkr(tile.amountPkr)}",
+                    undoAction = UndoAction.RestoreTile(dayIndex, previousTimestamp)
                 )
+            }
+        } else {
+            commitTiles(listOf(tile))
+        }
+    }
+
+    private fun commitTiles(tiles: List<SavingsTile>) {
+        if (tiles.isEmpty()) return
+        viewModelScope.launch {
+            val batch = repository.commitBatch(tiles.map { it.dayIndex }) ?: return@launch
+            val savedIds = batch.dayIndices.toSet()
+            val total = tiles.filter { it.dayIndex in savedIds }.sumOf { it.amountPkr }
+            val count = batch.dayIndices.size
+            showNotice(
+                message = "Saved $count ${if (count == 1) "tile" else "tiles"} · ${SavingsMath.formatPkr(total)}",
+                undoAction = UndoAction.RevertBatch(batch)
             )
         }
     }
 
-    fun setSavingsMode(mode: SavingsMode) {
+    // ---------------------------------------------------------------- Notice / Undo pill
+
+    fun undoNotice() {
+        val notice = controls.value.notice ?: return
+        val action = notice.undoAction ?: return
+        noticeJob?.cancel()
+        controls.update { it.copy(notice = null) }
         viewModelScope.launch {
-            repository.setSavingsMode(mode)
+            when (action) {
+                is UndoAction.RevertBatch -> repository.undoBatch(action.batch)
+                is UndoAction.RestoreTile -> repository.restoreTile(action.dayIndex, action.completedAtMillis)
+            }
         }
     }
 
-    fun setThemeMode(mode: ThemeMode) {
-        viewModelScope.launch {
-            repository.setThemeMode(mode)
+    private fun showNotice(message: String, undoAction: UndoAction? = null) {
+        val id = ++noticeCounter
+        controls.update { it.copy(notice = VaultNotice(id = id, message = message, undoAction = undoAction)) }
+        noticeJob?.cancel()
+        noticeJob = viewModelScope.launch {
+            delay(NOTICE_DURATION_MS)
+            controls.update { current -> if (current.notice?.id == id) current.copy(notice = null) else current }
         }
+    }
+
+    // ---------------------------------------------------------------- Settings & data safety
+
+    fun setSavingsMode(mode: SavingsMode) {
+        viewModelScope.launch { repository.setSavingsMode(mode) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { repository.setThemeMode(mode) }
     }
 
     fun openResetDialog() {
@@ -310,44 +307,83 @@ class VaultViewModel(
     }
 
     fun confirmResetChallenge() {
-        controls.update { it.copy(isResetDialogOpen = false, inspectedDayIndex = null) }
+        controls.update { it.copy(isResetDialogOpen = false, inspectedDayIndex = null, keypadInput = "") }
         viewModelScope.launch {
             repository.resetChallenge()
-            _events.emit(VaultUiEvent.ShowMessage("Challenge progress reset to 0 / 365"))
+            showNotice("Challenge reset · 0/${SavingsMath.TOTAL_DAYS}")
         }
     }
 
     suspend fun buildExportBackupJson(): String = repository.exportBackupJson()
 
     fun notifyExportSuccess(tileCount: Int) {
-        viewModelScope.launch {
-            _events.emit(VaultUiEvent.ShowMessage("Backup exported ($tileCount tiles saved)"))
-        }
+        showNotice("Backup exported · $tileCount ${if (tileCount == 1) "tile" else "tiles"}")
     }
 
     fun notifyBackupError(reason: String) {
-        viewModelScope.launch {
-            _events.emit(VaultUiEvent.ShowMessage(reason))
-        }
+        showNotice(reason)
     }
 
     fun importBackupJson(rawJson: String) {
         viewModelScope.launch {
-            val result = repository.importBackupJson(rawJson)
-            result.fold(
+            repository.importBackupJson(rawJson).fold(
                 onSuccess = { count ->
-                    val tileWord = if (count == 1) "tile" else "tiles"
-                    _events.emit(VaultUiEvent.ShowMessage("Backup restored • $count $tileWord loaded"))
+                    showNotice("Backup restored · $count ${if (count == 1) "tile" else "tiles"}")
                 },
                 onFailure = { error ->
-                    _events.emit(
-                        VaultUiEvent.ShowMessage(
-                            "Import failed: ${error.localizedMessage ?: "Invalid Vault 365 backup JSON"}"
-                        )
-                    )
+                    showNotice("Import failed: ${error.localizedMessage ?: "invalid Vault 365 backup"}")
                 }
             )
         }
+    }
+
+    // ---------------------------------------------------------------- Derivation
+
+    private fun buildSnapshot(entities: List<CompletedTileEntity>, prefs: UserPreferences): VaultSnapshot {
+        val completedMap = entities.associate { it.dayIndex to it.completedAtMillis }
+        val allTiles = SavingsMath.buildAllTiles(completedMap, prefs.savingsMode)
+        val completedTiles = allTiles.filter { it.isCompleted }
+        val uncheckedTiles = allTiles.filter { !it.isCompleted }
+        val totalSaved = completedTiles.sumOf { it.amountPkr }
+        val goal = SavingsMath.goalForMode(prefs.savingsMode)
+        val progressFraction = (totalSaved.toFloat() / goal).coerceIn(0f, 1f)
+
+        val timestamps = entities.map { it.completedAtMillis }
+        val zoneId = ZoneId.systemDefault()
+        val today = LocalDate.now(zoneId)
+
+        return VaultSnapshot(
+            savingsMode = prefs.savingsMode,
+            themeMode = prefs.themeMode,
+            allTiles = allTiles,
+            uncheckedTiles = uncheckedTiles,
+            totalSavedPkr = totalSaved,
+            goalPkr = goal,
+            remainingPkr = (goal - totalSaved).coerceAtLeast(0),
+            completedCount = completedTiles.size,
+            progressFraction = progressFraction,
+            progressPercent = (progressFraction * 100f).roundToInt(),
+            currentStreak = StatsCalculator.calculateCurrentStreak(timestamps, today, zoneId),
+            longestStreak = StatsCalculator.calculateLongestStreak(timestamps, zoneId),
+            paceReport = StatsCalculator.calculatePaceReport(
+                completedCount = completedTiles.size,
+                totalSavedPkr = totalSaved,
+                goalPkr = goal,
+                completedAtMillisList = timestamps,
+                today = today,
+                zoneId = zoneId
+            ),
+            monthlyBreakdown = StatsCalculator.calculateMonthlyBreakdown(completedTiles, zoneId),
+            recentActivity = completedTiles
+                .sortedByDescending { it.completedAtMillis ?: 0L }
+                .map { tile ->
+                    ActivityLogEntry(
+                        dayIndex = tile.dayIndex,
+                        amountPkr = tile.amountPkr,
+                        completedAtMillis = tile.completedAtMillis ?: 0L
+                    )
+                }
+        )
     }
 
     class Factory(private val repository: VaultRepository) : ViewModelProvider.Factory {
@@ -358,5 +394,9 @@ class VaultViewModel(
             }
             throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
         }
+    }
+
+    private companion object {
+        const val NOTICE_DURATION_MS = 3_000L
     }
 }

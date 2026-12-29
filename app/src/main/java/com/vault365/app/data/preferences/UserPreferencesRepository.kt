@@ -17,19 +17,14 @@ import java.io.IOException
 
 private val Context.vaultDataStore: DataStore<Preferences> by preferencesDataStore(name = "vault365_preferences")
 
-data class UserPreferences(
-    val savingsMode: SavingsMode = SavingsMode.ROUNDED_TENS,
-    val themeMode: ThemeMode = ThemeMode.DARK_SAGE
-)
-
-class UserPreferencesRepository(private val context: Context) {
+class UserPreferencesRepository(private val context: Context) : PreferencesStore {
 
     private object Keys {
         val SAVINGS_MODE = stringPreferencesKey("savings_mode")
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
-    val preferencesFlow: Flow<UserPreferences> = context.vaultDataStore.data
+    override val preferencesFlow: Flow<UserPreferences> = context.vaultDataStore.data
         .catch { exception ->
             if (exception is IOException) {
                 emit(emptyPreferences())
@@ -44,15 +39,15 @@ class UserPreferencesRepository(private val context: Context) {
             )
         }
 
-    suspend fun getCurrentPreferences(): UserPreferences = preferencesFlow.first()
+    override suspend fun getCurrentPreferences(): UserPreferences = preferencesFlow.first()
 
-    suspend fun setSavingsMode(mode: SavingsMode) {
+    override suspend fun setSavingsMode(mode: SavingsMode) {
         context.vaultDataStore.edit { prefs ->
             prefs[Keys.SAVINGS_MODE] = mode.name
         }
     }
 
-    suspend fun setThemeMode(mode: ThemeMode) {
+    override suspend fun setThemeMode(mode: ThemeMode) {
         context.vaultDataStore.edit { prefs ->
             prefs[Keys.THEME_MODE] = mode.name
         }

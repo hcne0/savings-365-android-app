@@ -16,6 +16,9 @@ interface CompletedTileDao {
     @Query("SELECT * FROM completed_tiles ORDER BY dayIndex ASC")
     suspend fun getAll(): List<CompletedTileEntity>
 
+    @Query("SELECT * FROM completed_tiles WHERE dayIndex = :dayIndex LIMIT 1")
+    suspend fun getByDayIndex(dayIndex: Int): CompletedTileEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(tile: CompletedTileEntity)
 

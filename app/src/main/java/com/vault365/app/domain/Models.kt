@@ -14,9 +14,8 @@ enum class ThemeMode {
 
 enum class GridFilter(val label: String) {
     ALL("All"),
-    REMAINING("Remaining"),
-    COMPLETED("Completed"),
-    HIGH_VALUE("Rs. 300+")
+    REMAINING("Left"),
+    COMPLETED("Done")
 }
 
 @Immutable
@@ -25,19 +24,14 @@ data class SavingsTile(
     val amountPkr: Int,
     val tierNumber: Int,
     val isCompleted: Boolean,
-    val completedAtMillis: Long?,
-    val isHighValue: Boolean
+    val completedAtMillis: Long?
 )
 
+/** A quiet group of up to 10 consecutive days, labelled only by its range (e.g. `1–10`). */
 @Immutable
 data class TierSection(
     val tierNumber: Int,
-    val startDay: Int,
-    val endDay: Int,
-    val headerTitle: String,
-    val rangeLabel: String,
-    val completedInTier: Int,
-    val totalInTier: Int,
+    val label: String,
     val tiles: List<SavingsTile>
 )
 
@@ -79,8 +73,7 @@ data class PaceReport(
 data class ActivityLogEntry(
     val dayIndex: Int,
     val amountPkr: Int,
-    val completedAtMillis: Long,
-    val isHighValue: Boolean
+    val completedAtMillis: Long
 )
 
 @Immutable

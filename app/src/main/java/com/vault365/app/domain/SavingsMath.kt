@@ -8,7 +8,6 @@ object SavingsMath {
     const val TOTAL_DAYS = 365
     const val TOTAL_TIERS = 37
     const val CHALLENGE_YEAR = 2027
-    const val HIGH_VALUE_THRESHOLD_PKR = 300
     const val GOAL_ROUNDED_TENS_PKR = 68_450
     const val GOAL_EXACT_PKR = 66_795
 
@@ -36,22 +35,19 @@ object SavingsMath {
     ): List<SavingsTile> {
         return List(TOTAL_DAYS) { index ->
             val dayIndex = index + 1
-            val amount = amountForDay(dayIndex, mode)
             val completedAt = completedTimestampsByDay[dayIndex]
             SavingsTile(
                 dayIndex = dayIndex,
-                amountPkr = amount,
+                amountPkr = amountForDay(dayIndex, mode),
                 tierNumber = tierForDay(dayIndex),
                 isCompleted = completedAt != null,
-                completedAtMillis = completedAt,
-                isHighValue = amount >= HIGH_VALUE_THRESHOLD_PKR
+                completedAtMillis = completedAt
             )
         }
     }
 
     fun buildTierSections(
         allTiles: List<SavingsTile>,
-        mode: SavingsMode,
         filter: GridFilter
     ): List<TierSection> {
         val result = ArrayList<TierSection>(TOTAL_TIERS)
@@ -59,34 +55,16 @@ object SavingsMath {
             val startDay = (tier - 1) * 10 + 1
             val endDay = minOf(tier * 10, TOTAL_DAYS)
             val tierTiles = allTiles.subList(startDay - 1, endDay)
-            val completedInTier = tierTiles.count { it.isCompleted }
             val filteredTiles = when (filter) {
                 GridFilter.ALL -> tierTiles
                 GridFilter.REMAINING -> tierTiles.filter { !it.isCompleted }
                 GridFilter.COMPLETED -> tierTiles.filter { it.isCompleted }
-                GridFilter.HIGH_VALUE -> tierTiles.filter { it.isHighValue }
             }
             if (filteredTiles.isEmpty()) continue
-
-            val headerTitle = when (mode) {
-                SavingsMode.ROUNDED_TENS -> {
-                    val tierAmount = tier * 10
-                    String.format(Locale.US, "Tier %02d • Rs. %d", tier, tierAmount)
-                }
-                SavingsMode.EXACT -> {
-                    String.format(Locale.US, "Tier %02d • Rs. %d–%d", tier, startDay, endDay)
-                }
-            }
-            val rangeLabel = "Days $startDay–$endDay"
             result.add(
                 TierSection(
                     tierNumber = tier,
-                    startDay = startDay,
-                    endDay = endDay,
-                    headerTitle = headerTitle,
-                    rangeLabel = rangeLabel,
-                    completedInTier = completedInTier,
-                    totalInTier = tierTiles.size,
+                    label = "$startDay–$endDay",
                     tiles = filteredTiles
                 )
             )
